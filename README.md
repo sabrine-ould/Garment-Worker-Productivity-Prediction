@@ -1,7 +1,6 @@
 # Project 8 — Manufacturing Productivity and Target Attainment
 
 **Dataset:** Productivity Prediction of Garment Employees (UCI #597 — 1,197 samples, 14 original features)  
-**Group Members:** OULD AROUSSI Sabrine, MESSAOUDI Assia Maroua, LAKHDARI Islam  
 **Fixed Random Seed:** `RANDOM_STATE = 42` (defined in `notebooks/shared_methodology.py`)
 
 ## Structure
