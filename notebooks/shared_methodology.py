@@ -1,16 +1,14 @@
-
 # shared_methodology.py
 
-import pandas as pd
 import numpy as np
+import pandas as pd
 
 from sklearn.compose import ColumnTransformer
-from sklearn.pipeline import Pipeline
-from sklearn.impute import SimpleImputer
-from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sklearn.decomposition import PCA
-from sklearn.model_selection import train_test_split
-from sklearn.model_selection import KFold
+from sklearn.impute import SimpleImputer
+from sklearn.model_selection import TimeSeriesSplit
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 # =====================================
 # 1. General settings
@@ -27,6 +25,11 @@ N_SPLITS = 5
 
 def load_data(path="data/Garment_Productivity_Clean.csv"):
     df = pd.read_csv(path)
+    df["date"] = pd.to_datetime(df["date"])
+
+    # Sort observations chronologically
+    df = df.sort_values("date").reset_index(drop=True)
+
     return df
 
 
@@ -35,15 +38,16 @@ def load_data(path="data/Garment_Productivity_Clean.csv"):
 # =====================================
 
 def get_feature_columns(X):
-    numerical_features = X.select_dtypes(
-        include=["int64", "float64"]
-    ).columns.tolist()
+    numerical_features = X.select_dtypes(include=["number"]).columns.tolist()
 
-    categorical_features = X.select_dtypes(
-        include=["object", "category", "bool"]
-    ).columns.tolist()
+    # Select all non-numeric, non-datetime columns (avoids pandas 3/4 str/object warnings)
+    categorical_features = [
+        col for col in X.columns
+        if col not in numerical_features
+        and not pd.api.types.is_datetime64_any_dtype(X[col])
+    ]
 
- # Team is categorical even if stored as numbers
+    # Team is categorical even though it is stored as integers (1..12)
     if "team" in numerical_features:
         numerical_features.remove("team")
         categorical_features.append("team")
@@ -51,49 +55,98 @@ def get_feature_columns(X):
     return numerical_features, categorical_features
 
 
-# 3. Common train/test split
+# =====================================
+# 4. Chronological 80/20 Train/Test Split
+# =====================================
 
 def split_data(df):
-    all_row_idx = np.arange(len(df))
-    train_row_idx, test_row_idx = train_test_split(
-        all_row_idx,
-        test_size=TEST_SIZE,
-        random_state=RANDOM_STATE,
-        shuffle=True
-    )
+    dates = pd.to_datetime(df["date"])
+    unique_dates = np.sort(dates.unique())
 
-    return train_row_idx, test_row_idx
+    split_point = int(len(unique_dates) * (1 - TEST_SIZE))
 
-# 4. Common 5-fold cross-validation
-def get_cv_splits(X_train):
-    cv = KFold(
-        n_splits=N_SPLITS,
-        shuffle=True,
-        random_state=RANDOM_STATE
-    )
+    train_dates = unique_dates[:split_point]
+    test_dates = unique_dates[split_point:]
 
-    return list(cv.split(X_train))
+    train_idx = np.where(dates.isin(train_dates))[0]
+    test_idx = np.where(dates.isin(test_dates))[0]
+
+    return train_idx, test_idx
+
 
 # =====================================
-# 5. Build preprocessing pipeline
+# 5. Common 5-fold Time-Series CV
+# =====================================
+
+def get_cv_splits(df_train):
+    dates = pd.to_datetime(df_train["date"])
+    train_dates = np.sort(dates.unique())
+
+    cv = TimeSeriesSplit(n_splits=N_SPLITS)
+    cv_splits = []
+
+    for train_idx, val_idx in cv.split(train_dates):
+        train_dates_fold = train_dates[train_idx]
+        val_dates_fold = train_dates[val_idx]
+
+        fold_train_idx = np.where(dates.isin(train_dates_fold))[0]
+        fold_val_idx = np.where(dates.isin(val_dates_fold))[0]
+
+        cv_splits.append((fold_train_idx, fold_val_idx))
+
+    return cv_splits
+
+
+# =====================================
+# 6. Build preprocessing pipeline
 # =====================================
 
 def build_preprocessor(numerical_features,
                        categorical_features,
-                       scale=True):
+                       scale=True,
+                       wip_strategy="median"):
+    """
+    Build a leakage-free ColumnTransformer.
 
-# Imputation
-    # Numerical features
-    numerical_pipeline = Pipeline([
-        ("imputer", SimpleImputer(strategy="median"))
-    ])
+    Parameters
+    ----------
+    numerical_features : list[str]
+    categorical_features : list[str]
+    scale : bool, default=True
+        Whether to apply StandardScaler to numerical features.
+    wip_strategy : {'median', 'zero', 'drop'}, default='median'
+        How to handle structurally missing `wip` (100% NaN in finishing):
+        - 'median': median imputation (neutral center after scaling)
+        - 'zero'  : constant 0.0 imputation for `wip`, median for other numeric columns
+        - 'drop'  : exclude `wip` from the numerical transformer
+    """
+    if wip_strategy not in ("median", "zero", "drop"):
+        raise ValueError("wip_strategy must be one of {'median', 'zero', 'drop'}")
 
-    if scale:
-        numerical_pipeline.steps.append(
-            ("scaler", StandardScaler())
+    transformers = []
+
+    if wip_strategy == "zero" and "wip" in numerical_features:
+        wip_steps = [("imputer", SimpleImputer(strategy="constant", fill_value=0.0))]
+        if scale:
+            wip_steps.append(("scaler", StandardScaler()))
+        transformers.append(("wip", Pipeline(wip_steps), ["wip"]))
+
+        other_num = [c for c in numerical_features if c != "wip"]
+        num_steps = [("imputer", SimpleImputer(strategy="median"))]
+        if scale:
+            num_steps.append(("scaler", StandardScaler()))
+        transformers.append(("num", Pipeline(num_steps), other_num))
+    else:
+        num_cols = (
+            [c for c in numerical_features if c != "wip"]
+            if wip_strategy == "drop"
+            else list(numerical_features)
         )
+        num_steps = [("imputer", SimpleImputer(strategy="median"))]
+        if scale:
+            num_steps.append(("scaler", StandardScaler()))
+        transformers.append(("num", Pipeline(num_steps), num_cols))
 
-    # Categorical features
     categorical_pipeline = Pipeline([
         ("imputer", SimpleImputer(strategy="most_frequent")),
         ("encoder", OneHotEncoder(
@@ -101,19 +154,14 @@ def build_preprocessor(numerical_features,
             sparse_output=False
         ))
     ])
+    transformers.append(("cat", categorical_pipeline, list(categorical_features)))
 
-    # Combine both pipelines
-    preprocessor = ColumnTransformer([
-        ("num", numerical_pipeline, numerical_features),
-        ("cat", categorical_pipeline, categorical_features)
-    ])
-
-    return preprocessor
+    return ColumnTransformer(transformers)
 
 
 # =====================================
-# 6. Build PCA
+# 7. Build PCA
 # =====================================
 
 def build_pca(n_components=0.95):
-    return PCA(n_components=n_components)
+    return PCA(n_components=n_components, random_state=RANDOM_STATE)
